@@ -461,9 +461,8 @@ dhcp_this_host_add() {
 			append_interface_name "$routername" "$ifname"
 
 		else
-			# This uses a static host file entry for only limited addresses.
-			# Use dnsmasq option "--expandhosts" to enable FQDN on host files.
-			ulaprefix="$(uci_get network @globals[0] ula_prefix)"
+			# This uses static host file entries for the first IPv4 address
+			# and all ULAs (fc00::/7) of the interface.
 			network_get_ipaddr lanaddr "$net"
 			network_get_ipaddrs6 lanaddrs6 "$net"
 
