@@ -106,6 +106,39 @@ int otto_l2_get_ageing_time(struct otto_dsa_priv *priv)
 	return t;
 }
 
+/* Unknown unicast is flooded to front ports only. See
+ * otto_dsa_83xx_mc_pmasks_setup() and the 93xx L2_UNKN_UC_FLD_PMSK setup.
+ *
+ * A standalone port has CPU-port FDB rows for its own addresses. It drops its
+ * lookup misses, or traps them to the CPU in promiscuous mode. A bridged port
+ * forwards the miss whatever DSA asks for: the bridge keeps its ports
+ * promiscuous as soon as more than one of them learns, and the bridge MAC is
+ * a static CPU-port FDB row from assisted learning.
+ */
+void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+{
+	u32 action;
+
+	if (!priv->r->l2_set_uc_lm_act)
+		return;
+	if (port < 0 || port >= priv->r->cpu_port)
+		return;
+	if (!priv->ports[port].phy && !priv->ports[port].has_pcs)
+		return;
+
+	guard(spinlock_bh)(&priv->uc_lm_lock);
+
+	if (priv->ports[port].bridged)
+		action = OTTO_L2_ACTION_FORWARD;
+	else if (priv->ports[port].host_uc_flood ||
+		 (priv->host_uc_missing_ports & BIT_ULL(port)))
+		action = OTTO_L2_ACTION_TRAP2CPU;
+	else
+		action = OTTO_L2_ACTION_DROP;
+
+	priv->r->l2_set_uc_lm_act(priv, port, action);
+}
+
 int otto_l2_table_init(struct otto_dsa_priv *priv)
 {
 	int hash_rows = otto_table_rows(priv->r->l2_uc_tbl);
@@ -219,6 +252,33 @@ bool otto_l2_holds(struct otto_dsa_priv *priv, int idx, u64 seed, struct otto_l2
 	return e->valid && otto_l2_seed_match(entry, seed);
 }
 
+static void otto_l2_flood_set(struct otto_dsa_priv *priv, int idx, int port, bool enable)
+{
+	u64 portmask = priv->r->l2_read_mcast_pmask(idx);
+
+	if (enable)
+		portmask |= BIT_ULL(port);
+	else
+		portmask &= ~BIT_ULL(port);
+
+	priv->r->l2_write_mcast_pmask(idx, portmask);
+}
+
+void otto_l2_enable_flood(struct otto_dsa_priv *priv, int port, bool enable)
+{
+	otto_l2_flood_set(priv, MC_PMASK_FRONT_PORTS_IDX, port, enable);
+}
+
+void otto_l2_enable_mcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
+{
+	otto_l2_flood_set(priv, MC_PMASK_UNKN_MC_IDX, port, enable);
+}
+
+void otto_l2_enable_bcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
+{
+	otto_l2_flood_set(priv, MC_PMASK_ALL_PORTS_IDX, port, enable);
+}
+
 /* Whether an L3 next hop can forward to the entry at L2 index @idx */
 bool otto_l2_nexthop_reaches(struct otto_dsa_priv *priv, int idx)
 {
@@ -274,6 +334,8 @@ static int otto_l2_838x_port_new_sa_fwd(int p)
 /* Fills an L2 entry structure from the SoC registers */
 static void otto_l2_838x_fill_entry(u32 r[], struct otto_l2_entry *e)
 {
+	memset(e, 0, sizeof(*e));
+
 	/* Table contains different entry types, we need to identify the right one:
 	 * Check for MC entries, first
 	 * In contrast to the RTL93xx SoCs, there is no valid bit, use heuristics to
@@ -356,15 +418,17 @@ static void otto_l2_838x_fill_row(u32 r[], struct otto_l2_entry *e)
 		if (!(e->mac[0] & 1)) {
 			r[0] |= e->is_static ? BIT(19) : 0;
 			r[0] |= (e->port & 0x1f) << 12;
-			r[0] |= e->vid;
 			r[1] |= e->block_da ? BIT(30) : 0;
 			r[1] |= e->block_sa ? BIT(31) : 0;
 			r[1] |= e->suspended ? BIT(29) : 0;
 			r[2] |= e->rvid & 0xfff;
+			/* A next hop holds its ROUTING row where others hold the VID */
 			if (e->next_hop) {
 				r[1] |= BIT(28);
 				r[0] |= e->nh_vlan_target ? BIT(9) : 0;
 				r[0] |= e->nh_route_id & 0x1ff;
+			} else {
+				r[0] |= e->vid;
 			}
 			r[0] |= (e->age & 0x3) << 17;
 		} else { /* L2 Multicast */
@@ -482,11 +546,12 @@ void otto_l2_838x_learning_setup(struct otto_dsa_priv *priv)
 
 void otto_l2_838x_enable_learning(struct otto_dsa_priv *priv, int port, bool enable)
 {
-	/* Limit learning to maximum: 16k entries */
+	/* Limit learning to maximum: 16k entries, after that just flood (bits 0-1) */
 
 	/* Force the write, as with the old read/modify/write accessors. */
 	regmap_write_bits(priv->map, RTL838X_L2_PORT_LRN_CONSTRT + (port << 2),
-			  0x3fff << 2, enable ? (0x3fff << 2) : 0);
+			  0x3fff << 2 | 0x3,
+			  (enable ? 0x3fff << 2 : 0) | OTTO_L2_ACTION_FORWARD);
 }
 
 void otto_l2_838x_set_port_new_sa_trap(struct otto_dsa_priv *priv, int port, bool trap)
@@ -504,22 +569,6 @@ void otto_l2_838x_set_uc_lm_act(struct otto_dsa_priv *priv, int port, u32 action
 	regmap_write_bits(priv->map, RTL838X_L2_PORT_LM_ACT(port),
 			  RTL83XX_L2_UC_LM_ACT_MASK,
 			  action & RTL83XX_L2_UC_LM_ACT_MASK);
-}
-
-void otto_l2_838x_enable_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
-	enum otto_l2_action action = enable ? OTTO_L2_ACTION_FORWARD : OTTO_L2_ACTION_DROP;
-
-	regmap_write_bits(priv->map, RTL838X_L2_PORT_LRN_CONSTRT + (port << 2),
-			  GENMASK(1, 0), action);
-}
-
-void otto_l2_838x_enable_mcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
-}
-
-void otto_l2_838x_enable_bcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
 }
 
 void otto_l2_838x_set_static_move_action(struct otto_dsa_priv *priv,
@@ -626,6 +675,8 @@ static int otto_l2_839x_port_new_sa_fwd(int p)
 
 static void otto_l2_839x_fill_entry(u32 r[], struct otto_l2_entry *e)
 {
+	memset(e, 0, sizeof(*e));
+
 	/* Table contains different entry types, we need to identify the right one:
 	 * Check for MC entries, first
 	 */
@@ -834,10 +885,11 @@ void otto_l2_839x_learning_setup(struct otto_dsa_priv *priv)
 
 void otto_l2_839x_enable_learning(struct otto_dsa_priv *priv, int port, bool enable)
 {
-	/* Limit learning to maximum: 32k entries */
+	/* Limit learning to maximum: 32k entries, after that just flood (bits 0-1) */
 
 	regmap_write_bits(priv->map, RTL839X_L2_PORT_LRN_CONSTRT + (port << 2),
-			  0x7fff << 2, enable ? (0x7fff << 2) : 0);
+			  0x7fff << 2 | 0x3,
+			  (enable ? 0x7fff << 2 : 0) | OTTO_L2_ACTION_FORWARD);
 }
 
 void otto_l2_839x_set_port_new_sa_trap(struct otto_dsa_priv *priv, int port, bool trap)
@@ -856,22 +908,6 @@ void otto_l2_839x_set_uc_lm_act(struct otto_dsa_priv *priv, int port, u32 action
 	regmap_write_bits(priv->map, RTL839X_L2_PORT_LM_ACT(port),
 			  RTL83XX_L2_UC_LM_ACT_MASK,
 			  action & RTL83XX_L2_UC_LM_ACT_MASK);
-}
-
-void otto_l2_839x_enable_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
-	enum otto_l2_action action = enable ? OTTO_L2_ACTION_FORWARD : OTTO_L2_ACTION_DROP;
-
-	regmap_write_bits(priv->map, RTL839X_L2_PORT_LRN_CONSTRT + (port << 2),
-			  GENMASK(1, 0), action);
-}
-
-void otto_l2_839x_enable_mcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
-}
-
-void otto_l2_839x_enable_bcast_flood(struct otto_dsa_priv *priv, int port, bool enable)
-{
 }
 
 void otto_l2_839x_set_static_move_action(struct otto_dsa_priv *priv,
@@ -1072,6 +1108,8 @@ u32 otto_l2_930x_hash_key(struct otto_dsa_priv *priv, u64 seed)
 /* Fills an L2 entry structure from the SoC registers */
 static void otto_l2_930x_fill_entry(u32 r[], struct otto_l2_entry *e)
 {
+	memset(e, 0, sizeof(*e));
+
 	pr_debug("In %s valid?\n", __func__);
 	e->valid = !!(r[2] & BIT(31));
 	if (!e->valid)
@@ -1271,57 +1309,6 @@ void otto_l2_930x_write_mcast_pmask(int idx, u64 portmask)
 	otto_table_write(RTL9300_TBL_MC_PORTMASK, idx, &pm);
 }
 
-/* Calculate both the block 0 and the block 1 hash, and return in
- * lower and higher word of the return value since only 12 bit of
- * the hash are significant
- */
-u32 otto_l2_930x_hash(struct otto_dsa_priv *priv, u64 seed)
-{
-	u32 ctrl = 0;
-	u32 k0, k1, h1, h2, h;
-
-	regmap_read(priv->map, RTL930X_L2_CTRL, &ctrl);
-
-	k0 = (u32) (((seed >> 55) & 0x1f) ^
-		    ((seed >> 44) & 0x7ff) ^
-		    ((seed >> 33) & 0x7ff) ^
-		    ((seed >> 22) & 0x7ff) ^
-		    ((seed >> 11) & 0x7ff) ^
-		    (seed & 0x7ff));
-
-	h1 = (seed >> 11) & 0x7ff;
-	h1 = ((h1 & 0x1f) << 6) | ((h1 >> 5) & 0x3f);
-
-	h2 = (seed >> 33) & 0x7ff;
-	h2 = ((h2 & 0x3f) << 5) | ((h2 >> 6) & 0x3f);
-
-	k1 = (u32) (((seed >> 55) & 0x1f) ^
-		    ((seed >> 44) & 0x7ff) ^
-		    h2 ^
-		    ((seed >> 22) & 0x7ff) ^
-		    h1 ^
-		    (seed & 0x7ff));
-
-	/* Algorithm choice for block 0 */
-	if (ctrl & BIT(0))
-		h = k1;
-	else
-		h = k0;
-
-	/* Algorithm choice for block 1
-	 * Since k0 and k1 are < 2048, adding 2048 will offset the hash into the second
-	 * half of hash-space
-	 * 2048 is in fact the hash-table size 16384 divided by 4 hashes per bucket
-	 * divided by 2 to divide the hash space in 2
-	 */
-	if (ctrl & BIT(1))
-		h |= (k1 + 2048) << 16;
-	else
-		h |= (k0 + 2048) << 16;
-
-	return h;
-}
-
 int otto_l2_930x_fast_age(struct otto_dsa_priv *priv, int port, int vid)
 {
 	u32 val;
@@ -1441,6 +1428,8 @@ u32 otto_l2_931x_hash_key(struct otto_dsa_priv *priv, u64 seed)
 /* Fills an L2 entry structure from the SoC registers */
 static void otto_l2_931x_fill_entry(u32 r[], struct otto_l2_entry *e)
 {
+	memset(e, 0, sizeof(*e));
+
 	pr_debug("In %s valid?\n", __func__);
 	e->valid = !!(r[0] & BIT(31));
 	if (!e->valid)
